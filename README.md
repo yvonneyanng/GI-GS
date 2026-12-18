@@ -1,225 +1,66 @@
-# GI-GS: Global Illumination Decomposition on Gaussian Splatting for Inverse Rendering
+# GI-GS on a Blackwell GPU (fork notes)
 
-##### Hongze Chen, [Zehong Lin](https://zhlinup.github.io/), [Jun Zhang](https://eejzhang.people.ust.hk/).
+GI-GS is a research tool that splits a Gaussian Splat scene into shape, material and light, so the lighting can be swapped afterwards. This fork has the changes I needed to get it running on a new NVIDIA Blackwell GPU (RTX PRO 5000, sm_120) with CUDA 12.8 and PyTorch 2.11.
 
-#### [**Paper**](https://arxiv.org/abs/2410.02619) | [**Project Page**](https://stopaimme.github.io/GI-GS-site/)  
+I started this to explore relighting in Gaussian Splats. The tool didn't run on ALA's GPU, so much of the work became learning how the GPU, CUDA, PyTorch and compiled plugins depend on each other, and fixing what broke between them.
 
-## Overview
+> **Status:** I made these changes on a studio machine that I no longer have access to. The edits below are rebuilt from my working notes, treat it as a record of what I changed and why.
 
-<p align="center">
-  <img width="100%" src="assets/pipeline.png"/>
-</p>
+I used Claude as a tutor while working on this: asking why each error happened, testing each fix, and checking its answers.
 
-https://github.com/user-attachments/assets/632ebe65-57c3-4757-97d5-6f373034b5da
+## The problem
 
-We present GI-GS, a novel inverse rendering framework that leverages 3D Gaussian Splatting (3DGS) and deferred shading to achieve photo-realistic novel view synthesis and relighting. In our framework, we first render a G-buffer to capture the detailed geometry and material properties of the scene. Then, we perform physically-based rendering (PBR) only for direct lighting. With the G-buffer and previous rendering results, the indirect lighting can be calculated through a lightweight path tracing. Our method effectively models indirect lighting under any given lighting conditions, thereby achieving better novel view synthesis and relighting. Quantitative and qualitative results show that our GI-GS outperforms existing baselines in both rendering quality and efficiency.
+GI-GS was written for older GPUs and older CUDA. Every layer has to agree, or nothing builds.
 
-## Installation
+<img src="docs/layers_must_agree.svg" alt="Every layer has to agree" width="50%">
 
-1. Clone the repo
+## What I changed
 
-```sh
-git clone https://github.com/stopaimme/GI-GS.git --recursive
-cd GI-GS
+| File                                                 | Problem                                                                                            | Fix                                                                          |
+| ---------------------------------------------------- | -------------------------------------------------------------------------------------------------- | ---------------------------------------------------------------------------- |
+| [`scene/gaussian_model.py`](scene/gaussian_model.py) | The code imports `pytorch3d`, which is not available for the new PyTorch                           | Wrote the one function it needs (`quaternion_to_matrix`) directly in PyTorch |
+| [`pbr/renderutils/ops.py`](pbr/renderutils/ops.py)   | GI-GS compiles a plugin on first run. The build worked, but Python searched in a different folder  | Added the build folder to Python's search path                               |
+| [`relight.py`](relight.py)                           | New PyTorch blocks loading the older checkpoint format by default, and `kornia` was never imported | Turned off the new safe-loading mode for this file and added the import      |
+
+## Setup I used
+
+Do not use the repo's own `environment.yml`. It pins Python 3.7 and CUDA 11.6, which do not work on Blackwell.
+
+```bash
+conda create -n gigs python=3.10 cuda-nvcc=12.8 -c nvidia
+conda activate gigs
+
+pip install torch torchvision --index-url https://download.pytorch.org/whl/cu128
+conda install cuda-nvrtc cuda-libraries-dev -c nvidia/label/cuda-12.8.0
+conda install gxx=13 -c conda-forge
+
+export CPATH=$CONDA_PREFIX/targets/x86_64-linux/include:$CPATH
+export LD_LIBRARY_PATH=$CONDA_PREFIX/lib/python3.10/site-packages/torch/lib:$LD_LIBRARY_PATH
+
+pip install ninja pyexr imageio
+pip install git+https://github.com/NVlabs/nvdiffrast.git --no-build-isolation
+pip install submodules/diff-gaussian-rasterization --no-build-isolation
+pip install submodules/simple-knn --no-build-isolation
 ```
 
-2. Create the environment
+Why each piece:
 
-```sh
-conda env create --file environment.yml
-conda activate GI-GS
+| Piece                  | Reason                                                   |
+| ---------------------- | -------------------------------------------------------- |
+| conda `cuda-nvcc=12.8` | Blackwell (sm_120) needs CUDA 12.8 or newer              |
+| PyTorch `cu128` build  | It has kernels for Blackwell                             |
+| `gxx=13`               | CUDA 12.8 rejects newer g++ versions                     |
+| `--no-build-isolation` | The build must see the PyTorch that is already installed |
+| `CPATH`                | Lets the compiler find the CUDA headers inside conda     |
 
-cd submodules
+## How the method works
 
-git clone https://github.com/NVlabs/nvdiffrast
-pip install ./nvdiffrast
+<img src="docs/what_gigs_does.svg" alt="What GI-GS does" width="50%">
 
-pip install ./simple-knn
-cd ./diff-gaussian-rasterization && python setup.py develop && cd ../..
-```
+## Credits
 
-## Dataset
+GI-GS is by Hongze Chen, Zehong Lin and Jun Zhang (ICLR 2025). The method and the original code are theirs. My changes are only the ones listed above.
 
-You can find the [Mip-NeRF 360](https://jonbarron.info/mipnerf360/) and [TensoIR-Synthetic](https://zenodo.org/records/7880113#.ZE68FHZBz18) datasets from the link provided by the paper authors. And the authors of TensoIR have provided the environment maps in this [link](https://drive.google.com/file/d/10WLc4zk2idf4xGb6nPL43OXTTHvAXSR3/view).
-
-## Running
-
-The training scripts heavily rely on the code provided by [GS-IR](https://github.com/lzhnb/GS-IR). Thanks for its great work!
-
-### TensoIR-Synthetic
-
-Take the `lego` case as an example.
-
-**Training**
-
-```sh
-python train.py \
--m outputs/lego/ \
--s datasets/TensoIR/lego/ \
---iterations 35000 \
---eval \
---gamma \
---radius 0.8 \
---bias 0.01 \
---thick 0.05 \
---delta 0.0625 \
---step 16 \
---start 8 \
---indirect
-```
-> set `--gamma` to enable **linear_to_sRGB** will cause *better relighting results* but *worse novel view synthesis results*  
-> set `--indirect` to enable indirect illumination modelling 
-
-**Global illumination settings**
-
-- radius →  path tracing range
-- bias → ensure ray hit the surface
-- thick → thickness of the surface
-- delta → angle interval to control the num-sample
-- step → path tracing steps
-- start → path tracing starting point
-
-You can change the radius, bias, thick, delta, step, step ,start to achieve different indirect illumination and occlusion. For the precise meanings, please refer to [forward.cu (line 635-910)](https://github.com/stopaimme/GI-GS/blob/master/submodules/diff-gaussian-rasterization/cuda_rasterizer/forward.cu).
-
-
-
-**Evaluation (Novel View Synthesis)**
-
-```sh
-python render.py \
--m outputs/lego \
--s datasets/TensoIR/lego/ \
---checkpoint outputs/lego/chkpnt35000.pth \
---eval \
---skip_train \
---pbr \
---gamma \
---indirect
-```
-
-**Evaluation (Normal)**
-
-```sh
-python normal_eval.py \
---gt_dir datasets/TensoIR/lego/ \
---output_dir outputs/lego/test/ours_None
-```
-
-**Evaluation (Albedo)**
-
-```sh
-python render.py \
--m outputs/lego \
--s datasets/TensoIR/lego/ \
---checkpoint outputs/lego/chkpnt35000.pth \
---eval \
---skip_train \
---brdf_eval
-```
-
-**Relighting**
-
-```sh
-python relight.py \
--m outputs/lego \
--s datasets/TensoIR/lego/ \
---checkpoint outputs/lego/chkpnt35000.pth \
---hdri datasets/TensoIR/Environment_Maps/high_res_envmaps_2k/bridge.hdr \
---eval \
---gamma
-```
-
-> set `--gamma` to enable **linear_to_sRGB** will cause better relighting results but worse novel view synthesis results
-
-**Relighting Evaluation**
-
-```sh
-python relight_eval.py \
---output_dir outputs/lego/test/ours_None/relight/ \
---gt_dir datasets/TensoIR/lego/
-```
-
-### Mip-NeRF 360
-
-Take the `bicycle` case as an example.
-
-**Training**
-
-```sh
-python train.py \
--m outputs/bicycle \
--s datasets/nerf_real_360/bicycle/ \
---iterations 40000 \
--i images_4 \
--r 1 \
---eval \
---metallic \
---radius 0.8 \
---bias 0.01 \
---thick 0.05 \
---delta 0.0625 \
---step 16 \
---start 8 \
---degree 3 \
---indirect
-```
-
-> `-i images_4` for outdoor scenes and `-i images_2` for indoor scenes  
-> `-r 1` for resolution scaling (not rescale)  
-> `-degree 3` for bicycle, flowers, stump and `-degree 1` for garden, treehill and indoor scenes. We find that set SH_degree to 1 can achieve better geometry.  
-> set `--metallic` choose to reconstruct metallicness  
-> set `--gamma` to enable **linear_to_sRGB** will cause better relighting results but worse novel view synthesis results  
-> set `--indirect` to enable indirect illumination modelling  
-
-
-**Evaluation**
-
-```sh
-python render.py \
--m outputs/bicycle \
--s datasets/nerf_real_360/bicycle/ \
---checkpoint outputs/bicycle/chkpnt40000.pth \
--i images_4 \
--r 1 \
---eval \
---skip_train \
---pbr \
---metallic \
---indirect
-```
-
-> set `--gamma` to enable **linear_to_sRGB** will cause better relighting results but worse novel view synthesis results
-
-**Relighting**
-
-```sh
-python relight.py \
--m outputs/bicycle \
--s datasets/nerf_real_360/bicycle/ \
---checkpoint outputs/bicycle/chkpnt40000.pth \
---hdri datasets/TensoIR/Environment_Maps/high_res_envmaps_2k/bridge.hdr \
---eval \
---gamma
-```
-
-> set `--gamma` to enable **linear_to_sRGB** will cause better relighting results but worse novel view synthesis results
-
-## Acknowledge
-
-- [GS-IR](https://github.com/lzhnb/GS-IR) (Provides framework)⭐
-- [gaussian-splatting](https://github.com/graphdeco-inria/gaussian-splatting)
-- [nvdiffrast](https://github.com/NVlabs/nvdiffrast)
-- [nvdiffrec](https://github.com/NVlabs/nvdiffrec)
-
-
-
-## Citation
-
-```bibtex
-@inproceedings{chen2025gigs,
-      title={GI-GS: Global Illumination Decomposition on Gaussian Splatting for Inverse Rendering}, 
-      author={Hongze Chen and Zehong Lin and Jun Zhang},
-      booktitle={ICLR},
-      year={2025},
-}
-```
+- [Original repo](https://github.com/stopaimme/GI-GS), with the dataset, training and relighting instructions
+- [Paper](https://arxiv.org/abs/2410.02619)
+- [Project page](https://stopaimme.github.io/GI-GS-site/)
