@@ -18,7 +18,7 @@ import torch.nn as nn
 import torch.nn.functional as F
 from plyfile import PlyData, PlyElement
 from simple_knn._C import distCUDA2
-from pytorch3d.transforms import quaternion_to_matrix
+from torch.nn.functional import normalize
 from utils.sh_utils import RGB2SH
 
 from arguments import GroupParams
@@ -32,6 +32,17 @@ from utils.general_utils import (
 from utils.graphics_utils import BasicPointCloud
 from utils.sh_utils import RGB2SH
 from utils.system_utils import mkdir_p
+
+
+def quaternion_to_matrix(quaternions):
+    quaternions = normalize(quaternions, p=2, dim=-1)
+    w, x, y, z = quaternions.unbind(-1)
+    m = torch.stack([
+        1 - 2*(y*y + z*z), 2*(x*y - w*z), 2*(x*z + w*y),
+        2*(x*y + w*z), 1 - 2*(x*x + z*z), 2*(y*z - w*x),
+        2*(x*z - w*y), 2*(y*z + w*x), 1 - 2*(x*x + y*y)
+    ], dim=-1).reshape(*quaternions.shape[:-1], 3, 3)
+    return m
 
 
 class GaussianModel:
