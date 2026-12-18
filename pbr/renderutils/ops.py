@@ -79,6 +79,8 @@ def _get_plugin():
          extra_cuda_cflags=opts, extra_ldflags=ldflags, with_cuda=True, verbose=True)
 
     # Import, cache, and return the compiled module.
+    import sys
+    sys.path.insert(0, torch.utils.cpp_extension._get_build_directory('renderutils_plugin', False))
     import renderutils_plugin
     _cached_plugin = renderutils_plugin
     return _cached_plugin
